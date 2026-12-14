@@ -288,6 +288,17 @@ impl PakFileEntry {
         }
     }
 
+    fn from_vec(name: String, offset: u32, data: Vec<u8>) -> Result<PakFileEntry, Box<dyn Error>> {
+        let size =
+            u32::try_from(data.len()).map_err(|_| pak_error("File size exceeds u32::MAX"))?;
+        Ok(PakFileEntry {
+            name,
+            offset,
+            size,
+            data,
+        })
+    }
+
     /// Writes the file entry metadata (64 bytes) to a writer
     ///
     /// The name is padded with null bytes to 56 bytes, followed by
@@ -563,17 +574,17 @@ impl Pak {
         pakfilepath: &str,
     ) -> Result<(), Box<dyn Error>> {
         let infile_path = PathBuf::from(infilepath);
-        if !infile_path.exists() {
-            return Err(Box::new(PakFileError {
-                msg: "File does not exist!".to_string(),
-            }));
-        }
-        let data = fs::read(&infile_path)?;
-        if u32::try_from(data.len()).is_err() {
-            return Err(pak_error("File size exceeds u32::MAX"));
-        }
+        let data = match fs::read(&infile_path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Box::new(PakFileError {
+                    msg: "File does not exist!".to_string(),
+                }));
+            }
+            Err(e) => return Err(Box::new(e)),
+        };
 
-        let fe = PakFileEntry::new(pakfilepath.to_string(), 0, &data);
+        let fe = PakFileEntry::from_vec(pakfilepath.to_string(), 0, data)?;
         self.add_file(fe)?;
         Ok(())
     }

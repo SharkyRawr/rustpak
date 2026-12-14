@@ -303,6 +303,13 @@ mod tests {
     }
 
     #[test]
+    fn pak_append_missing_file_errors() {
+        let mut pak = Pak::new();
+        let result = pak.append_file("test_missing_input_file.txt".to_string(), "missing.txt");
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn pak_rejects_malformed_input() -> Result<(), Box<dyn Error>> {
         let short_file = "test_short.pak";
         let bad_magic_file = "test_bad_magic.pak";
