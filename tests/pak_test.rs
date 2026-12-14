@@ -302,6 +302,26 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pak_save_preserves_existing_permissions() -> Result<(), Box<dyn Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let test_file = "test_permissions.pak";
+        let mut pak = Pak::new();
+        pak.add_file(PakFileEntry::new("a.txt".to_string(), 0, b"one"))?;
+        pak.save(test_file.to_string())?;
+        std::fs::set_permissions(test_file, std::fs::Permissions::from_mode(0o600))?;
+
+        pak.add_file(PakFileEntry::new("b.txt".to_string(), 0, b"two"))?;
+        pak.save(test_file.to_string())?;
+
+        let mode = std::fs::metadata(test_file)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        std::fs::remove_file(test_file)?;
+        Ok(())
+    }
+
     #[test]
     fn pak_append_missing_file_errors() {
         let mut pak = Pak::new();

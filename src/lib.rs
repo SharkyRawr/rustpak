@@ -518,6 +518,7 @@ impl Pak {
     ///
     /// Repacks files contiguously after the directory and writes to a
     /// temporary file in the same directory before replacing `filename`.
+    /// Existing destination permissions are preserved.
     ///
     /// # Arguments
     ///
@@ -542,6 +543,7 @@ impl Pak {
                 file.write_all(entry.get_data())?;
             }
             file.flush()?;
+            file.sync_all()?;
             Ok(())
         })();
 
@@ -549,6 +551,10 @@ impl Pak {
         if let Err(e) = write_result {
             let _ = fs::remove_file(&temp_path);
             return Err(e);
+        }
+        if let Err(e) = copy_existing_permissions(&path, &temp_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(Box::new(e));
         }
         if let Err(e) = fs::rename(&temp_path, &path) {
             let _ = fs::remove_file(&temp_path);
@@ -612,6 +618,14 @@ fn ensure_no_symlink_components(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn copy_existing_permissions(destination: &Path, temp: &Path) -> io::Result<()> {
+    match fs::metadata(destination) {
+        Ok(metadata) => fs::set_permissions(temp, metadata.permissions()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn write_bytes_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
