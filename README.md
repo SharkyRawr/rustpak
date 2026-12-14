@@ -44,6 +44,12 @@ rustpak = "0.1"
 
 ### CLI
 
+Create a new `.pak` archive:
+
+```bash
+rustpak create archive.pak
+```
+
 List files in a `.pak` archive:
 
 ```bash
@@ -62,13 +68,33 @@ Extract with directory structure:
 rustpak extract archive.pak maps/e1m1.bsp output/ -r
 ```
 
+With `-r`, an existing directory or a path ending in `/` is used as a base directory, so the `-r` example writes `output/maps/e1m1.bsp`. Without `-r` and without an explicit output path, only the file's base name is written in the current directory.
+
 Append a file to an archive:
 
 ```bash
 rustpak append archive.pak new_file.dat
 ```
 
-With `-r`, an existing directory or a path ending in `/` is used as a base directory, so the example above writes `output/maps/e1m1.bsp`. Without `-r` and without an explicit output path, only the file's base name is written in the current directory.
+Extract all files from an archive:
+
+```bash
+rustpak extract archive.pak --all output/ -r
+```
+
+With `--all`, the optional path argument is treated as a destination directory; `-r` preserves each entry's directory structure inside it.
+
+Append a file under a chosen name inside the archive:
+
+```bash
+rustpak append archive.pak new_file.dat --as maps/new_file.dat
+```
+
+Remove a file from an archive:
+
+```bash
+rustpak remove archive.pak maps/e1m1.bsp
+```
 
 Commands exit with a nonzero status when an operation fails.
 
@@ -126,6 +152,8 @@ A `.pak` file consists of three parts:
 
 3. **File Data**
    - Raw file contents at offsets specified in directory
+
+Loading rejects empty or duplicate file names and overlapping payload ranges.
 
 ## Documentation
 

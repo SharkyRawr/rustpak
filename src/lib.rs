@@ -22,6 +22,7 @@
 //! ```
 
 use std::{
+    collections::HashSet,
     error::Error,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -38,6 +39,11 @@ fn pak_error(msg: &str) -> Box<dyn Error> {
 }
 
 fn validate_entry_name(name: &str) -> Result<(), PakFileError> {
+    if name.is_empty() {
+        return Err(PakFileError {
+            msg: "File name is empty".to_string(),
+        });
+    }
     if name.len() > 55 {
         return Err(PakFileError {
             msg: "File name exceeds 55 bytes".to_string(),
@@ -75,6 +81,7 @@ fn parse_entry_record(header_buf: &[u8]) -> Result<(String, u32, u32), Box<dyn E
     let name = String::from_utf8(namebuf[..nul_range_end].to_vec())?
         .trim()
         .to_string();
+    validate_entry_name(&name)?;
     Ok((name, offset, size))
 }
 
@@ -405,9 +412,14 @@ impl Pak {
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(&mut directory)?;
 
-        let mut pakfiles: Vec<PakFileEntry> = Vec::new();
+        let mut records = Vec::new();
+        let mut names = HashSet::new();
+        let mut ranges = Vec::new();
         for entry_buf in directory.chunks_exact(64) {
             let (name, offset, size) = parse_entry_record(entry_buf)?;
+            if !names.insert(name.clone()) {
+                return Err(pak_error("Duplicate file name in directory"));
+            }
             let data_start = u64::from(offset);
             let data_end = data_start
                 .checked_add(u64::from(size))
@@ -415,10 +427,24 @@ impl Pak {
             if data_end > file_len {
                 return Err(pak_error("File data is out of bounds"));
             }
+            if size > 0 {
+                ranges.push((data_start, data_end));
+            }
+            records.push((name, offset, size));
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(pak_error("Overlapping file data ranges"));
+            }
+        }
+
+        let mut pakfiles: Vec<PakFileEntry> = Vec::with_capacity(records.len());
+        for (name, offset, size) in records {
             let data_len = usize::try_from(size)
                 .map_err(|_| pak_error("File size exceeds addressable memory"))?;
             let mut data = vec![0u8; data_len];
-            file.seek(SeekFrom::Start(data_start))?;
+            file.seek(SeekFrom::Start(u64::from(offset)))?;
             file.read_exact(&mut data)?;
             pakfiles.push(PakFileEntry {
                 name,

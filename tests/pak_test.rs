@@ -55,6 +55,24 @@ mod tests {
         Ok(())
     }
 
+    fn raw_pak(entries: &[(&str, u32, u32)], payload: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"PACK");
+        data.extend_from_slice(&12u32.to_le_bytes());
+        let dir_size = u32::try_from(entries.len() * 64).unwrap();
+        data.extend_from_slice(&dir_size.to_le_bytes());
+        for (name, offset, size) in entries {
+            let mut record = vec![0u8; 64];
+            let name_bytes = name.as_bytes();
+            record[..name_bytes.len()].copy_from_slice(name_bytes);
+            record[56..60].copy_from_slice(&offset.to_le_bytes());
+            record[60..64].copy_from_slice(&size.to_le_bytes());
+            data.extend_from_slice(&record);
+        }
+        data.extend_from_slice(payload);
+        data
+    }
+
     #[test]
     fn pak_from_file() -> Result<(), Box<dyn Error>> {
         let pak = Pak::from_file("extras.pak".to_string())?;
@@ -373,14 +391,48 @@ mod tests {
     }
 
     #[test]
-    fn pak_rejects_long_entry_name() {
+    fn pak_rejects_invalid_entry_names() {
         let mut pak = Pak::new();
-        let result = pak.add_file(PakFileEntry::new("x".repeat(56), 0, b"hi"));
-        assert!(result.is_err());
+        assert!(pak
+            .add_file(PakFileEntry::new("x".repeat(56), 0, b"hi"))
+            .is_err());
+        assert!(pak
+            .add_file(PakFileEntry::new(String::new(), 0, b"hi"))
+            .is_err());
+        assert!(pak
+            .add_file(PakFileEntry::new("bad\0name".to_string(), 0, b"hi"))
+            .is_err());
 
         let mut out = Vec::new();
         let result = PakFileEntry::new("x".repeat(56), 0, b"hi").write_to(&mut out);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn pak_rejects_duplicate_empty_and_overlapping_entries() -> Result<(), Box<dyn Error>> {
+        let duplicate = "test_dup_entry.pak";
+        let empty = "test_empty_name.pak";
+        let overlap = "test_overlap.pak";
+
+        std::fs::write(
+            duplicate,
+            raw_pak(&[("a.txt", 12 + 128, 1), ("a.txt", 12 + 129, 1)], b"ab"),
+        )?;
+        assert!(Pak::from_file(duplicate.to_string()).is_err());
+
+        std::fs::write(empty, raw_pak(&[("", 12 + 64, 1)], b"a"))?;
+        assert!(Pak::from_file(empty.to_string()).is_err());
+
+        std::fs::write(
+            overlap,
+            raw_pak(&[("a.txt", 12 + 128, 3), ("b.txt", 12 + 129, 3)], b"abcd"),
+        )?;
+        assert!(Pak::from_file(overlap.to_string()).is_err());
+
+        std::fs::remove_file(duplicate)?;
+        std::fs::remove_file(empty)?;
+        std::fs::remove_file(overlap)?;
+        Ok(())
     }
 
     #[test]
@@ -452,6 +504,72 @@ mod tests {
 
         std::fs::remove_file(link)?;
         std::fs::remove_dir(target)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn cli_create_append_remove_and_extract_all() -> Result<(), Box<dyn Error>> {
+        let bin = env!("CARGO_BIN_EXE_rustpak");
+        let dir = std::env::temp_dir().join(format!("rustpak-cli-features-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let pak_path = dir.join("new.pak");
+        std::fs::write(dir.join("input.txt"), b"hello")?;
+
+        let status = std::process::Command::new(bin)
+            .current_dir(&dir)
+            .arg("create")
+            .arg(&pak_path)
+            .status()?;
+        assert!(status.success());
+
+        let status = std::process::Command::new(bin)
+            .current_dir(&dir)
+            .arg("create")
+            .arg(&pak_path)
+            .status()?;
+        assert!(!status.success());
+
+        let status = std::process::Command::new(bin)
+            .current_dir(&dir)
+            .arg("append")
+            .arg(&pak_path)
+            .arg("input.txt")
+            .args(["--as", "sub/renamed.txt"])
+            .status()?;
+        assert!(status.success());
+        let pak = Pak::from_file(pak_path.to_string_lossy().into_owned())?;
+        assert_eq!(pak.files.len(), 1);
+        assert_eq!(pak.files[0].name, "sub/renamed.txt");
+        assert_eq!(*pak.files[0].get_data(), b"hello");
+
+        let status = std::process::Command::new(bin)
+            .current_dir(&dir)
+            .arg("remove")
+            .arg(&pak_path)
+            .arg("sub/renamed.txt")
+            .status()?;
+        assert!(status.success());
+        let pak = Pak::from_file(pak_path.to_string_lossy().into_owned())?;
+        assert!(pak.files.is_empty());
+
+        let mut pak = Pak::new();
+        pak.add_file(PakFileEntry::new("a.txt".to_string(), 0, b"alpha"))?;
+        pak.add_file(PakFileEntry::new("sub/b.txt".to_string(), 0, b"beta"))?;
+        let all_pak = dir.join("all.pak");
+        pak.save(all_pak.to_string_lossy().into_owned())?;
+
+        let status = std::process::Command::new(bin)
+            .current_dir(&dir)
+            .arg("extract")
+            .arg(&all_pak)
+            .args(["--all", "outdir/", "-r"])
+            .status()?;
+        assert!(status.success());
+        assert_eq!(std::fs::read(dir.join("outdir/a.txt"))?, b"alpha");
+        assert_eq!(std::fs::read(dir.join("outdir/sub/b.txt"))?, b"beta");
+
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
