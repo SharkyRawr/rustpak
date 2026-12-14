@@ -389,6 +389,52 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn entry_save_to_replaces_atomically() -> Result<(), Box<dyn Error>> {
+        let dest = "test_atomic_out.txt";
+        let entry_old = PakFileEntry::new("safe.txt".to_string(), 0, b"old");
+        let entry_new = PakFileEntry::new("safe.txt".to_string(), 0, b"new");
+
+        entry_old.save_to(dest, true)?;
+        entry_new.save_to(dest, true)?;
+        assert_eq!(std::fs::read(dest)?, b"new");
+        std::fs::remove_file(dest)?;
+
+        let dir = "test_atomic_dir";
+        std::fs::create_dir(dir)?;
+        assert!(entry_new.save_to(dir, true).is_err());
+        let leftovers = std::fs::read_dir(".")?
+            .filter_map(std::result::Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".test_atomic_dir.")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_save_to_rejects_symlinked_parent() -> Result<(), Box<dyn Error>> {
+        let target = "test_symlink_target";
+        let link = "test_symlink_link";
+        std::fs::create_dir(target)?;
+        std::os::unix::fs::symlink(target, link)?;
+        let entry = PakFileEntry::new("safe.txt".to_string(), 0, b"data");
+
+        let result = entry.save_to(&format!("{link}/out.txt"), true);
+        assert!(result.is_err());
+        assert!(!std::path::Path::new(target).join("out.txt").exists());
+
+        std::fs::remove_file(link)?;
+        std::fs::remove_dir(target)?;
+        Ok(())
+    }
+
     #[cfg(feature = "cli")]
     #[test]
     fn cli_extract_honors_outfile_and_exit_status() -> Result<(), Box<dyn Error>> {

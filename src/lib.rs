@@ -212,7 +212,8 @@ impl PakFileEntry {
     ///
     /// # Errors
     ///
-    /// Returns an error if the path escapes the current directory or file operations fail
+    /// Returns an error if the path escapes the current directory, traverses
+    /// a symbolic link, or file operations fail
     pub fn save_to(&self, path: &str, with_full_path: bool) -> Result<String, std::io::Error> {
         let path = Path::new(path);
         let dest = if with_full_path {
@@ -232,11 +233,6 @@ impl PakFileEntry {
                     "Path escapes target directory",
                 ));
             }
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
             path.to_path_buf()
         } else {
             let file_name = path
@@ -251,7 +247,15 @@ impl PakFileEntry {
             PathBuf::from(file_name)
         };
 
-        fs::write(&dest, &self.data)?;
+        ensure_no_symlink_components(&dest)?;
+        if with_full_path {
+            if let Some(parent) = dest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+        }
+        write_bytes_atomic(&dest, &self.data)?;
         dest.to_str().map(ToString::to_string).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -588,6 +592,41 @@ impl Pak {
         self.add_file(fe)?;
         Ok(())
     }
+}
+
+// shortcut: symlink checks are racy, use openat/O_NOFOLLOW if extracting untrusted archives concurrently
+fn ensure_no_symlink_components(path: &Path) -> io::Result<()> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Path traverses a symbolic link",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn write_bytes_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    let (temp_path, mut file) = create_temp_file(path)?;
+    let write_result = file.write_all(data).and_then(|()| file.flush());
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn create_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
