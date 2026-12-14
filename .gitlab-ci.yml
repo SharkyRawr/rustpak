@@ -6,10 +6,20 @@ rust-latest:
   image: rust:latest
   before_script:
     - rustup update
-    - rustup component add clippy
+    - rustup component add clippy rustfmt
   script:
+    - cargo fmt --all -- --check
     - cargo clippy --all-targets -- -D warnings -W clippy::pedantic
+    - cargo clippy --no-default-features --all-targets -- -D warnings -W clippy::pedantic
     - cargo build --verbose
     - cargo test --verbose
+    - cargo test --no-default-features --verbose
+
+rust-msrv:
+  stage: build
+  image: rust:1.85
+  script:
+    - cargo test --locked --verbose
+    - cargo test --locked --no-default-features --verbose
 
 
