@@ -17,9 +17,13 @@ The `.pak` format is a simple archive format used by Quake, Half-Life, and other
 - Add, remove, and extract files
 - CLI tool for common operations
 - Binary format validation for header, directory, and payload bounds
+- Atomic archive saves and file extraction
+- Path traversal and symlink rejection during extraction
 - Supports files with directory structures
 
 ## Installation
+
+Requires Rust 1.85 or newer.
 
 ### CLI Tool
 
@@ -64,6 +68,10 @@ Append a file to an archive:
 rustpak append archive.pak new_file.dat
 ```
 
+With `-r`, an existing directory or a path ending in `/` is used as a base directory, so the example above writes `output/maps/e1m1.bsp`. Without `-r` and without an explicit output path, only the file's base name is written in the current directory.
+
+Commands exit with a nonzero status when an operation fails.
+
 ### Library
 
 ```rust
@@ -83,7 +91,7 @@ let data = b"Hello, world!".to_vec();
 let entry = PakFileEntry::new("new_file.txt".to_string(), 0, &data);
 pak.add_file(entry)?;
 
-// Save modifications
+// Save modifications (entry offsets are recalculated on save)
 pak.save("archive_modified.pak".to_string())?;
 ```
 
@@ -112,7 +120,7 @@ A `.pak` file consists of three parts:
    - Directory size: Size of directory (4 bytes)
 
 2. **Directory** (64 bytes per file)
-   - File name: Null-terminated string, 56 bytes
+   - File name: Null-terminated string, 56 bytes (up to 55 bytes plus terminator)
    - File offset: Offset to file data (4 bytes)
    - File size: Size of file data (4 bytes)
 
