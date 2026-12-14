@@ -10,7 +10,7 @@
 //! use rustpak::Pak;
 //!
 //! // Load an existing pak file
-//! let pak = Pak::from_file("data.pak".to_string()).unwrap();
+//! let mut pak = Pak::from_file("data.pak".to_string()).unwrap();
 //!
 //! // List all files
 //! for file in &pak.files {
@@ -22,14 +22,61 @@
 //! ```
 
 use std::{
-    borrow::Borrow,
     error::Error,
-    fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
-    path,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{self, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use byteorder::{ByteOrder, LittleEndian, WriteBytesExt};
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn pak_error(msg: &str) -> Box<dyn Error> {
+    Box::new(PakFileError {
+        msg: msg.to_string(),
+    })
+}
+
+fn validate_entry_name(name: &str) -> Result<(), PakFileError> {
+    if name.len() > 55 {
+        return Err(PakFileError {
+            msg: "File name exceeds 55 bytes".to_string(),
+        });
+    }
+    if name.as_bytes().contains(&0) {
+        return Err(PakFileError {
+            msg: "File name contains a null byte".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn parse_entry_record(header_buf: &[u8]) -> Result<(String, u32, u32), Box<dyn Error>> {
+    if header_buf.len() < 64 {
+        return Err(pak_error("Buffer too short for file entry"));
+    }
+    let namebuf = &header_buf[0..56];
+    let nul_range_end = namebuf
+        .iter()
+        .position(|&c| c == b'\0')
+        .unwrap_or(namebuf.len());
+    let offset = u32::from_le_bytes([
+        header_buf[56],
+        header_buf[57],
+        header_buf[58],
+        header_buf[59],
+    ]);
+    let size = u32::from_le_bytes([
+        header_buf[60],
+        header_buf[61],
+        header_buf[62],
+        header_buf[63],
+    ]);
+    let name = String::from_utf8(namebuf[..nul_range_end].to_vec())?
+        .trim()
+        .to_string();
+    Ok((name, offset, size))
+}
 
 /// Header structure for .pak archive files
 ///
@@ -75,10 +122,13 @@ impl PakHeader {
     /// Returns an error if the buffer is too short or contains invalid UTF-8 for the magic bytes
     #[must_use = "the result should be used, as it may contain parsing errors"]
     pub fn from_u8(buf: &[u8]) -> Result<PakHeader, Box<dyn Error>> {
+        if buf.len() < 12 {
+            return Err(pak_error("Buffer too short for header"));
+        }
         Ok(PakHeader {
             id: String::from_utf8(buf[0..4].to_vec())?,
-            offset: LittleEndian::read_u32(&buf[4..8]),
-            size: LittleEndian::read_u32(&buf[8..12]),
+            offset: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            size: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
         })
     }
 
@@ -90,11 +140,14 @@ impl PakHeader {
     ///
     /// # Errors
     ///
-    /// Returns an error if writing to the writer fails
+    /// Returns an error if the magic is not 4 bytes or writing to the writer fails
     pub fn write_to<W: io::Write>(&self, mut writer: W) -> Result<(), Box<dyn Error>> {
+        if self.id.len() != 4 {
+            return Err(pak_error("Header magic must be exactly 4 bytes"));
+        }
         writer.write_all(self.id.as_bytes())?;
-        writer.write_u32::<LittleEndian>(self.offset)?;
-        writer.write_u32::<LittleEndian>(self.size)?;
+        writer.write_all(&self.offset.to_le_bytes())?;
+        writer.write_all(&self.size.to_le_bytes())?;
         Ok(())
     }
 }
@@ -130,23 +183,21 @@ impl PakFileEntry {
     /// Returns an error if buffer sizes are insufficient or data is out of bounds
     #[must_use = "the result should be used, as it may contain parsing errors"]
     pub fn from_u8(header_buf: &[u8], file_buf: &[u8]) -> Result<PakFileEntry, Box<dyn Error>> {
-        let namebuf = header_buf[0..56].to_vec();
-
-        let nul_range_end = namebuf
-            .iter()
-            .position(|&c| c == b'\0')
-            .unwrap_or(namebuf.len()); // default to length if no `\0` present
-
-        let offset = LittleEndian::read_u32(&header_buf[56..60]);
-        let size = LittleEndian::read_u32(&header_buf[60..64]);
+        let (name, offset, size) = parse_entry_record(header_buf)?;
+        let start = offset as usize;
+        let end = start
+            .checked_add(size as usize)
+            .ok_or_else(|| pak_error("File range overflows"))?;
+        let data = file_buf
+            .get(start..end)
+            .ok_or_else(|| pak_error("File data is out of bounds"))?
+            .to_vec();
 
         Ok(PakFileEntry {
-            name: String::from_utf8(header_buf[0..nul_range_end].to_vec())?
-                .trim()
-                .to_string(),
+            name,
             offset,
             size,
-            data: (file_buf[offset as usize..(offset + size) as usize]).to_vec(),
+            data,
         })
     }
 
@@ -155,55 +206,58 @@ impl PakFileEntry {
     /// # Arguments
     ///
     /// * `path` - Destination path for the extracted file
-    /// * `with_full_path` - If true, creates directory structure from path;
-    ///   if false, only uses filename
+    /// * `with_full_path` - If true, writes to `path` and creates parent directories,
+    ///   rejecting paths with `..`, root, or drive-prefix components;
+    ///   if false, only uses the filename in the current directory
     ///
     /// # Errors
     ///
-    /// Returns an error if file operations fail
-    ///
-    /// # Panics
-    ///
-    /// Panics if the path has no parent directory or if the filename cannot be converted to UTF-8
+    /// Returns an error if the path escapes the current directory or file operations fail
     pub fn save_to(&self, path: &str, with_full_path: bool) -> Result<String, std::io::Error> {
-        let data: &Vec<u8> = self.data.borrow();
-        let mut path = path::Path::new(&path);
-
-        if with_full_path {
+        let path = Path::new(path);
+        let dest = if with_full_path {
+            if path.as_os_str().is_empty()
+                || path.is_absolute()
+                || path.components().any(|component| {
+                    matches!(
+                        component,
+                        path::Component::ParentDir
+                            | path::Component::RootDir
+                            | path::Component::Prefix(_)
+                    )
+                })
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Path escapes target directory",
+                ));
+            }
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            } else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Path has no parent directory",
-                ));
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
             }
-        } else if let Some(file_name) = path.file_name() {
-            if let Some(file_str) = file_name.to_str() {
-                path = path::Path::new(file_str);
-            } else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Filename contains invalid UTF-8 characters",
-                ));
-            }
+            path.to_path_buf()
         } else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Path has no filename",
-            ));
-        }
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Path has no valid filename",
+                    )
+                })?;
+            PathBuf::from(file_name)
+        };
 
-        std::fs::write(path, data)?;
-        Ok(path
-            .to_str()
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Path contains invalid UTF-8 characters",
-                )
-            })?
-            .to_string())
+        fs::write(&dest, &self.data)?;
+        dest.to_str().map(ToString::to_string).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path contains invalid UTF-8 characters",
+            )
+        })
     }
 
     /// Returns a reference to the file's raw data
@@ -216,8 +270,9 @@ impl PakFileEntry {
     ///
     /// # Arguments
     ///
-    /// * `name` - The file name/path (will be stored in file table)
-    /// * `offset` - Byte offset within the .pak file where data will be stored
+    /// * `name` - The file name/path (must be at most 55 bytes)
+    /// * `offset` - Byte offset within the .pak file where data will be stored;
+    ///   recalculated when added to a `Pak`
     /// * `data` - The actual file contents
     ///
     /// # Panics
@@ -244,16 +299,14 @@ impl PakFileEntry {
     ///
     /// # Errors
     ///
-    /// Returns an error if writing fails
+    /// Returns an error if the name is too long, contains a null byte, or writing fails
     pub fn write_to<W: io::Write>(&self, mut writer: W) -> Result<(), Box<dyn Error>> {
+        validate_entry_name(&self.name)?;
         let mut buf = self.name.as_bytes().to_vec();
-
-        while buf.len() < 56 {
-            buf.push(0_u8);
-        }
-        writer.write_all(buf.as_slice())?;
-        writer.write_u32::<LittleEndian>(self.offset)?;
-        writer.write_u32::<LittleEndian>(self.size)?;
+        buf.resize(56, 0);
+        writer.write_all(&buf)?;
+        writer.write_all(&self.offset.to_le_bytes())?;
+        writer.write_all(&self.size.to_le_bytes())?;
 
         Ok(())
     }
@@ -282,12 +335,16 @@ impl Default for Pak {
 impl Pak {
     /// Creates a new empty Pak archive
     ///
-    /// Returns a Pak with empty path, default header, and no files.
+    /// Returns a Pak with an empty path, a header pointing to the directory at
+    /// byte 12 with size zero, and no files.
     #[must_use]
     pub fn new() -> Pak {
         Pak {
             pak_path: String::new(),
-            header: PakHeader::new(),
+            header: PakHeader {
+                offset: 12,
+                ..PakHeader::new()
+            },
             files: Vec::new(),
         }
     }
@@ -303,23 +360,57 @@ impl Pak {
     /// Returns an error if the file doesn't exist, can't be read,
     /// or has an invalid format
     pub fn from_file(path: String) -> Result<Pak, Box<dyn Error>> {
-        let bytes = std::fs::read(&path)?;
-        let pakheader = PakHeader::from_u8(&bytes)?;
-        let num_files = pakheader.size / 64;
+        let mut file = File::open(&path)?;
+        let file_len = file.metadata()?.len();
+        let mut header_buf = [0u8; 12];
+        if let Err(e) = file.read_exact(&mut header_buf) {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                return Err(pak_error("Buffer too short for header"));
+            }
+            return Err(Box::new(e));
+        }
+        let pakheader = PakHeader::from_u8(&header_buf)?;
+        if pakheader.id != "PACK" {
+            return Err(pak_error("Invalid pak magic"));
+        }
+        if pakheader.size % 64 != 0 {
+            return Err(pak_error("Directory size is not a multiple of 64"));
+        }
 
-        let file_table_offset = pakheader.offset;
-        let mut my_offset: u32 = 0;
+        let start = u64::from(pakheader.offset);
+        let end = start
+            .checked_add(u64::from(pakheader.size))
+            .ok_or_else(|| pak_error("Directory range overflows"))?;
+        if end > file_len {
+            return Err(pak_error("Directory is out of bounds"));
+        }
+        let directory_len =
+            usize::try_from(pakheader.size).map_err(|_| pak_error("Directory size too large"))?;
+        let mut directory = vec![0u8; directory_len];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut directory)?;
+
         let mut pakfiles: Vec<PakFileEntry> = Vec::new();
-
-        for _i in 0..num_files {
-            let file_entry = PakFileEntry::from_u8(
-                &bytes[(file_table_offset + my_offset) as usize
-                    ..(file_table_offset + my_offset + 64) as usize],
-                &bytes,
-            )?;
-            pakfiles.push(file_entry);
-
-            my_offset += 64;
+        for entry_buf in directory.chunks_exact(64) {
+            let (name, offset, size) = parse_entry_record(entry_buf)?;
+            let data_start = u64::from(offset);
+            let data_end = data_start
+                .checked_add(u64::from(size))
+                .ok_or_else(|| pak_error("File range overflows"))?;
+            if data_end > file_len {
+                return Err(pak_error("File data is out of bounds"));
+            }
+            let data_len = usize::try_from(size)
+                .map_err(|_| pak_error("File size exceeds addressable memory"))?;
+            let mut data = vec![0u8; data_len];
+            file.seek(SeekFrom::Start(data_start))?;
+            file.read_exact(&mut data)?;
+            pakfiles.push(PakFileEntry {
+                name,
+                offset,
+                size,
+                data,
+            });
         }
 
         Ok(Pak {
@@ -327,6 +418,38 @@ impl Pak {
             header: pakheader,
             files: pakfiles,
         })
+    }
+
+    /// Recomputes the canonical layout: directory at byte 12, payloads after it.
+    fn sync_layout(&mut self) -> Result<(), Box<dyn Error>> {
+        let dir_size = self
+            .files
+            .len()
+            .checked_mul(64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| pak_error("Directory size exceeds u32::MAX"))?;
+        let mut next = 12u32
+            .checked_add(dir_size)
+            .ok_or_else(|| pak_error("Archive layout exceeds u32::MAX"))?;
+        let mut offsets = Vec::with_capacity(self.files.len());
+        for file in &self.files {
+            let data_len = u32::try_from(file.data.len())
+                .map_err(|_| pak_error("File size exceeds u32::MAX"))?;
+            if data_len != file.size {
+                return Err(pak_error("File size does not match data length"));
+            }
+            offsets.push(next);
+            next = next
+                .checked_add(file.size)
+                .ok_or_else(|| pak_error("Archive layout exceeds u32::MAX"))?;
+        }
+
+        self.header.offset = 12;
+        self.header.size = dir_size;
+        for (file, offset) in self.files.iter_mut().zip(offsets) {
+            file.offset = offset;
+        }
+        Ok(())
     }
 
     /// Adds a file entry to the archive
@@ -337,14 +460,20 @@ impl Pak {
     ///
     /// # Errors
     ///
-    /// Returns an error if a file with the same name already exists
+    /// Returns an error if the name is invalid, a file with the same name
+    /// already exists, or the archive layout overflows `u32`
     pub fn add_file(&mut self, file: PakFileEntry) -> Result<&mut Pak, Box<dyn Error>> {
+        validate_entry_name(&file.name)?;
         if self.files.iter().any(|f| f.name.eq(&file.name)) {
             Err(Box::new(PakFileError {
                 msg: "File already exists".to_string(),
             }))
         } else {
             self.files.push(file);
+            if let Err(e) = self.sync_layout() {
+                self.files.pop();
+                return Err(e);
+            }
             Ok(self)
         }
     }
@@ -357,10 +486,11 @@ impl Pak {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is not found
+    /// Returns an error if the file is not found or the archive layout overflows `u32`
     pub fn remove_file(&mut self, filename: &str) -> Result<(), Box<dyn Error>> {
         if let Some(p) = self.files.iter().position(|p| p.name.eq(&filename)) {
             self.files.remove(p);
+            self.sync_layout()?;
             Ok(())
         } else {
             Err(Box::new(PakFileError {
@@ -371,10 +501,8 @@ impl Pak {
 
     /// Saves the archive to a file
     ///
-    /// Writes the archive in standard .pak format:
-    /// - 12-byte header
-    /// - File table entries (64 bytes each)
-    /// - File data at specified offsets
+    /// Repacks files contiguously after the directory and writes to a
+    /// temporary file in the same directory before replacing `filename`.
     ///
     /// # Arguments
     ///
@@ -382,28 +510,35 @@ impl Pak {
     ///
     /// # Errors
     ///
-    /// Returns an error if file creation or writing fails
-    ///
-    /// # Panics
-    ///
-    /// Panics if the directory size exceeds `u32::MAX`
-    pub fn save(&self, filename: String) -> Result<(), Box<dyn Error>> {
-        let mut hdr = PakHeader::new();
-        hdr.offset = 12;
-        hdr.size = u32::try_from(self.files.len() * 64).expect("directory size exceeds u32::MAX");
+    /// Returns an error if the layout overflows `u32`, an entry is invalid,
+    /// or file creation, writing, or replacement fails
+    pub fn save(&mut self, filename: String) -> Result<(), Box<dyn Error>> {
+        self.sync_layout()?;
 
-        let mut f = File::create(filename)?;
-        hdr.write_to(&f)?;
+        let path = PathBuf::from(filename);
+        let (temp_path, mut file) = create_temp_file(&path)?;
+        let write_result = (|| -> Result<(), Box<dyn Error>> {
+            self.header.write_to(&mut file)?;
+            for entry in &self.files {
+                entry.write_to(&mut file)?;
+            }
+            for entry in &self.files {
+                file.seek(SeekFrom::Start(u64::from(entry.offset)))?;
+                file.write_all(entry.get_data())?;
+            }
+            file.flush()?;
+            Ok(())
+        })();
 
-        for file in &self.files {
-            file.write_to(&f)?;
+        drop(file);
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(e);
         }
-
-        for file in &self.files {
-            f.seek(SeekFrom::Start(u64::from(file.offset)))?;
-            io::Write::write(&mut f, file.data.as_slice())?;
+        if let Err(e) = fs::rename(&temp_path, &path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(Box::new(e));
         }
-
         Ok(())
     }
 
@@ -420,50 +555,59 @@ impl Pak {
     /// # Errors
     ///
     /// Returns an error if the input file doesn't exist or can't be read,
-    /// or if a file with that name already exists in the archive
-    ///
-    /// # Panics
-    ///
-    /// Panics if opening the pak file fails, reading file metadata fails,
-    /// reading file data fails, or if adding the file to the archive fails
+    /// exceeds `u32::MAX` bytes, has an invalid name, or a file with that
+    /// name already exists in the archive
     pub fn append_file(
         &mut self,
         infilepath: String,
         pakfilepath: &str,
     ) -> Result<(), Box<dyn Error>> {
-        fn get_last_offset(path: String) -> Result<u32, Box<dyn Error>> {
-            let f = File::open(path)?;
-            let metadata = f.metadata()?;
-            let len = metadata.len();
-            u32::try_from(len).map_err(|_| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "file size exceeds u32::MAX",
-                )) as Box<dyn Error>
-            })
-        }
-
-        fn get_file_data(path: String) -> Result<Vec<u8>, Box<dyn Error>> {
-            let mut f = File::open(path)?;
-            let mut vec: Vec<u8> = Vec::new();
-            f.read_to_end(&mut vec)?;
-            Ok(vec)
-        }
-
-        let newfilepath = path::Path::new(&infilepath);
-        if !newfilepath.exists() {
+        let infile_path = PathBuf::from(infilepath);
+        if !infile_path.exists() {
             return Err(Box::new(PakFileError {
                 msg: "File does not exist!".to_string(),
             }));
         }
+        let data = fs::read(&infile_path)?;
+        if u32::try_from(data.len()).is_err() {
+            return Err(pak_error("File size exceeds u32::MAX"));
+        }
 
-        let last_offset = get_last_offset(self.pak_path.clone())?;
-        let data = get_file_data(infilepath)?;
-
-        let fe = PakFileEntry::new(pakfilepath.to_string(), last_offset, &data);
+        let fe = PakFileEntry::new(pakfilepath.to_string(), 0, &data);
         self.add_file(fe)?;
         Ok(())
     }
+}
+
+fn create_temp_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Path has no filename"))?;
+    for _ in 0..100 {
+        let candidate = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Could not create temporary file",
+    ))
 }
 
 impl std::fmt::Display for Pak {

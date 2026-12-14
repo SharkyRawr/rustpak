@@ -8,7 +8,7 @@ rust-latest:
     - rustup update
     - rustup component add clippy
   script:
-    - cargo clippy -- -W clippy::pedantic
+    - cargo clippy --all-targets -- -D warnings -W clippy::pedantic
     - cargo build --verbose
     - cargo test --verbose
 

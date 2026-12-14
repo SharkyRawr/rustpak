@@ -1,4 +1,6 @@
 use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use rustpak::Pak;
 
@@ -41,55 +43,70 @@ enum Commands {
     },
 }
 
-fn main() {
+fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    match cli.command {
-        Commands::List { pakfile } => match list_pak_file(pakfile) {
-            Ok(()) => {}
-            Err(e) => {
-                eprintln!("Pak file error: {e}");
-            }
-        },
+    let result = match cli.command {
+        Commands::List { pakfile } => list_pak_file(pakfile),
         Commands::Extract {
             pakfile,
             path,
             outfile,
             recursive,
-        } => {
-            let outfile = outfile.unwrap_or_else(|| path.clone());
-            match extract_file_from_pak_to_path(pakfile, &path, &outfile, recursive) {
-                Ok(finalpath) => {
-                    eprintln!("Extracted: '{}' to '{}'", &path, finalpath);
-                }
-                Err(e) => {
-                    eprintln!("Pak file error: {e}");
-                }
-            }
+        } => extract_file_from_pak_to_path(pakfile, &path, outfile.as_deref(), recursive)
+            .map(|finalpath| eprintln!("Extracted: '{path}' to '{finalpath}'")),
+        Commands::Append { pakfile, path } => add_file_to_pak(pakfile, &path),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Pak file error: {e}");
+            ExitCode::FAILURE
         }
-        Commands::Append { pakfile, path } => match add_file_to_pak(pakfile, &path) {
-            Ok(()) => {}
-            Err(e) => {
-                eprintln!("Pak file error: {e}");
-            }
-        },
     }
 }
 
 fn extract_file_from_pak_to_path(
     pakfile: String,
     path: &str,
-    outfile: &str,
+    outfile: Option<&str>,
     recursive: bool,
 ) -> Result<String, Box<dyn Error>> {
     let pak = Pak::from_file(pakfile)?;
-    match pak.files.iter().find(|pf| pf.name.eq(&path)) {
-        Some(pakfile) => match pakfile.save_to(outfile, recursive) {
-            Ok(path) => Ok(path),
-            Err(e) => Err(Box::new(e)),
-        },
-        None => Err("File not found in PakFile or other error!".into()),
-    }
+    let entry = pak
+        .files
+        .iter()
+        .find(|pf| pf.name.eq(path))
+        .ok_or("File not found in PakFile or other error!")?;
+
+    let destination = match outfile {
+        Some(out) => {
+            let out_path = Path::new(out);
+            if recursive
+                && (out.ends_with('/')
+                    || out.ends_with(std::path::MAIN_SEPARATOR)
+                    || out_path.is_dir())
+            {
+                out_path.join(&entry.name)
+            } else {
+                out_path.to_path_buf()
+            }
+        }
+        None if recursive => PathBuf::from(&entry.name),
+        None => {
+            let file_name = Path::new(&entry.name)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("Entry has no valid filename")?;
+            PathBuf::from(file_name)
+        }
+    };
+
+    let destination = destination
+        .to_str()
+        .ok_or("Destination path contains invalid UTF-8 characters")?;
+    Ok(entry.save_to(destination, recursive || outfile.is_some())?)
 }
 
 fn list_pak_file(pakfile: String) -> Result<(), Box<dyn Error>> {

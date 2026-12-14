@@ -1,10 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use byteorder::{LittleEndian, ReadBytesExt};
     use rustpak::{Pak, PakFileEntry, PakFileError};
     use std::error::Error;
-    use std::io::Cursor;
-    use std::io::Read;
 
     fn verify_pak_structure(pak: &Pak, expected_file_count: usize) {
         assert_eq!(pak.header.id, "PACK", "Header should have PACK magic");
@@ -22,19 +19,10 @@ mod tests {
         let data = std::fs::read(test_file)?;
 
         assert!(data.len() >= 12, "Pak file too small for header");
+        assert_eq!(&data[0..4], b"PACK", "File should start with PACK magic");
 
-        let mut cursor = Cursor::new(&data);
-
-        let mut magic = [0u8; 4];
-        cursor.read_exact(&mut magic)?;
-        assert_eq!(
-            String::from_utf8_lossy(&magic),
-            "PACK",
-            "File should start with PACK magic"
-        );
-
-        let offset = cursor.read_u32::<LittleEndian>()?;
-        let size = cursor.read_u32::<LittleEndian>()?;
+        let offset = u32::from_le_bytes(data[4..8].try_into()?);
+        let size = u32::from_le_bytes(data[8..12].try_into()?);
 
         assert_eq!(
             size,
@@ -42,17 +30,17 @@ mod tests {
             "Size field should equal file count * 64"
         );
 
-        cursor.set_position(u64::from(offset));
+        let dir_start = offset as usize;
         for i in 0..expected_file_count {
-            let mut name_buf = vec![0u8; 56];
-            cursor.read_exact(&mut name_buf)?;
+            let base = dir_start + (i as usize) * 64;
+            let name_buf = &data[base..base + 56];
 
             let nul_pos = name_buf.iter().position(|&c| c == b'\0').unwrap_or(56);
             let name = String::from_utf8_lossy(&name_buf[..nul_pos]);
             assert!(!name.is_empty(), "File {i} should have a valid name");
 
-            let file_offset = cursor.read_u32::<LittleEndian>()?;
-            let file_size = cursor.read_u32::<LittleEndian>()?;
+            let file_offset = u32::from_le_bytes(data[base + 56..base + 60].try_into()?);
+            let file_size = u32::from_le_bytes(data[base + 60..base + 64].try_into()?);
 
             assert!(
                 file_offset >= 12,
@@ -70,7 +58,7 @@ mod tests {
     #[test]
     fn pak_from_file() -> Result<(), Box<dyn Error>> {
         let pak = Pak::from_file("extras.pak".to_string())?;
-        verify_pak_structure(&pak, pak.files.len());
+        verify_pak_structure(&pak, 139);
         Ok(())
     }
 
@@ -82,6 +70,9 @@ mod tests {
         assert_eq!(pak.files.len(), 1, "Should have 1 file");
         assert_eq!(pak.files[0].name, "test.txt");
         assert_eq!(pak.files[0].size, 2);
+        assert_eq!(pak.files[0].offset, 12 + 64);
+        assert_eq!(pak.header.offset, 12);
+        assert_eq!(pak.header.size, 64);
         assert_eq!(*pak.files[0].get_data(), vec![b'H', b'i']);
 
         Ok(())
@@ -271,11 +262,159 @@ mod tests {
 
         assert_eq!(&data[0..4], b"PACK", "Magic bytes should be PACK");
 
-        let mut cursor = Cursor::new(&data[4..8]);
-        let offset = cursor.read_u32::<LittleEndian>()?;
+        let offset = u32::from_le_bytes(data[4..8].try_into()?);
         assert_eq!(offset, 12, "Offset should point after header");
 
         std::fs::remove_file(test_file)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pak_append_file_and_reload() -> Result<(), Box<dyn Error>> {
+        let pak_file = "test_append.pak";
+        let input_a = "test_append_a.txt";
+        let input_b = "test_append_b.txt";
+
+        let mut pak = Pak::new();
+        pak.add_file(PakFileEntry::new("first.txt".to_string(), 0, b"first data"))?;
+        pak.save(pak_file.to_string())?;
+
+        std::fs::write(input_a, b"second data")?;
+        std::fs::write(input_b, b"third data")?;
+
+        let mut loaded = Pak::from_file(pak_file.to_string())?;
+        loaded.append_file(input_a.to_string(), "second.txt")?;
+        loaded.append_file(input_b.to_string(), "third.txt")?;
+        loaded.save(pak_file.to_string())?;
+
+        let reloaded = Pak::from_file(pak_file.to_string())?;
+        verify_pak_structure(&reloaded, 3);
+        verify_binary_format(pak_file, 3)?;
+        assert_eq!(*reloaded.files[0].get_data(), b"first data");
+        assert_eq!(reloaded.files[1].name, "second.txt");
+        assert_eq!(*reloaded.files[1].get_data(), b"second data");
+        assert_eq!(reloaded.files[2].name, "third.txt");
+        assert_eq!(*reloaded.files[2].get_data(), b"third data");
+
+        std::fs::remove_file(pak_file)?;
+        std::fs::remove_file(input_a)?;
+        std::fs::remove_file(input_b)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pak_rejects_malformed_input() -> Result<(), Box<dyn Error>> {
+        let short_file = "test_short.pak";
+        let bad_magic_file = "test_bad_magic.pak";
+        let bad_dir_file = "test_bad_dir.pak";
+        let bad_entry_file = "test_bad_entry.pak";
+
+        std::fs::write(short_file, b"NO")?;
+        assert!(Pak::from_file(short_file.to_string()).is_err());
+
+        let mut bad_magic = Vec::new();
+        bad_magic.extend_from_slice(b"NOPE");
+        bad_magic.extend_from_slice(&12u32.to_le_bytes());
+        bad_magic.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(bad_magic_file, bad_magic)?;
+        assert!(Pak::from_file(bad_magic_file.to_string()).is_err());
+
+        let mut bad_dir = Vec::new();
+        bad_dir.extend_from_slice(b"PACK");
+        bad_dir.extend_from_slice(&12u32.to_le_bytes());
+        bad_dir.extend_from_slice(&64u32.to_le_bytes());
+        std::fs::write(bad_dir_file, bad_dir)?;
+        assert!(Pak::from_file(bad_dir_file.to_string()).is_err());
+
+        let mut bad_entry = Vec::new();
+        bad_entry.extend_from_slice(b"PACK");
+        bad_entry.extend_from_slice(&12u32.to_le_bytes());
+        bad_entry.extend_from_slice(&64u32.to_le_bytes());
+        let mut record = vec![0u8; 64];
+        record[0..5].copy_from_slice(b"x.txt");
+        record[56..60].copy_from_slice(&u32::MAX.to_le_bytes());
+        record[60..64].copy_from_slice(&1u32.to_le_bytes());
+        bad_entry.extend_from_slice(&record);
+        std::fs::write(bad_entry_file, bad_entry)?;
+        assert!(Pak::from_file(bad_entry_file.to_string()).is_err());
+
+        std::fs::remove_file(short_file)?;
+        std::fs::remove_file(bad_magic_file)?;
+        std::fs::remove_file(bad_dir_file)?;
+        std::fs::remove_file(bad_entry_file)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pak_rejects_long_entry_name() {
+        let mut pak = Pak::new();
+        let result = pak.add_file(PakFileEntry::new("x".repeat(56), 0, b"hi"));
+        assert!(result.is_err());
+
+        let mut out = Vec::new();
+        let result = PakFileEntry::new("x".repeat(56), 0, b"hi").write_to(&mut out);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn entry_save_to_rejects_traversal() -> Result<(), Box<dyn Error>> {
+        let entry = PakFileEntry::new("safe.txt".to_string(), 0, b"data");
+        assert!(entry.save_to("../escape.txt", true).is_err());
+        assert!(entry.save_to("/escape.txt", true).is_err());
+
+        let subdir = "test_extract_subdir";
+        let dest = format!("{subdir}/out.txt");
+        let saved = entry.save_to(&dest, true)?;
+        assert_eq!(saved, dest);
+        assert_eq!(std::fs::read(&dest)?, b"data");
+        std::fs::remove_file(&dest)?;
+        std::fs::remove_dir(subdir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn entry_save_to_without_full_path_uses_filename() -> Result<(), Box<dyn Error>> {
+        let entry = PakFileEntry::new("safe.txt".to_string(), 0, b"data");
+        let saved = entry.save_to("some/dir/out.txt", false)?;
+        assert_eq!(saved, "out.txt");
+        assert_eq!(std::fs::read("out.txt")?, b"data");
+        std::fs::remove_file("out.txt")?;
+        Ok(())
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn cli_extract_honors_outfile_and_exit_status() -> Result<(), Box<dyn Error>> {
+        let bin = env!("CARGO_BIN_EXE_rustpak");
+        let dir = std::env::temp_dir().join(format!("rustpak-cli-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let pak_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("extras.pak");
+
+        let status = std::process::Command::new(bin)
+            .current_dir(&dir)
+            .arg("extract")
+            .arg(&pak_path)
+            .args(["credits.txt", "nested/out.txt"])
+            .status()?;
+        assert!(status.success());
+        assert!(dir.join("nested/out.txt").is_file());
+
+        let status = std::process::Command::new(bin)
+            .current_dir(&dir)
+            .arg("extract")
+            .arg(&pak_path)
+            .args(["credits.txt", "outdir/", "-r"])
+            .status()?;
+        assert!(status.success());
+        assert!(dir.join("outdir/credits.txt").is_file());
+
+        let status = std::process::Command::new(bin)
+            .current_dir(&dir)
+            .args(["list", "missing.pak"])
+            .status()?;
+        assert!(!status.success());
+
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

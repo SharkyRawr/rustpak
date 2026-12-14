@@ -16,7 +16,7 @@ The `.pak` format is a simple archive format used by Quake, Half-Life, and other
 - Create new `.pak` archives
 - Add, remove, and extract files
 - CLI tool for common operations
-- Full binary format validation
+- Binary format validation for header, directory, and payload bounds
 - Supports files with directory structures
 
 ## Installation
@@ -78,13 +78,9 @@ for file in &pak.files {
     println!("{} - {} bytes", file.name, file.size);
 }
 
-// Add a new file
+// Add a new file (offset is assigned when the archive is saved)
 let data = b"Hello, world!".to_vec();
-let entry = PakFileEntry::new(
-    "new_file.txt".to_string(),
-    12 + (pak.files.len() as u32 + 1) * 64,
-    data,
-);
+let entry = PakFileEntry::new("new_file.txt".to_string(), 0, &data);
 pak.add_file(entry)?;
 
 // Save modifications
@@ -100,7 +96,7 @@ let pak = Pak::from_file("archive.pak".to_string())?;
 
 for file in &pak.files {
     if file.name == "maps/e1m1.bsp" {
-        file.save_to("output/e1m1.bsp".to_string(), false)?;
+        file.save_to("output/e1m1.bsp", true)?;
         break;
     }
 }
